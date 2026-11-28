@@ -125,7 +125,9 @@ public final class PublicBoard {
                     chosen.getView().setY(y);
                 }
             }
-            if(hp>=0) chosen.getHitPoints().setHitPoints(Math.min(chosen.getHitPoints().getMaximum(),Math.max(1,hp)));
+            if (hp >= 0 && chosen.getHitPoints() != null) {
+                chosen.getHitPoints().setHitPoints(Math.min(chosen.getHitPoints().getMaximum(), Math.max(1, hp)));
+            }
         }
         for(CharacterEntity c:remaining) c.getHitPoints().setHitPoints(0);
     }

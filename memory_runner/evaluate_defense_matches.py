@@ -66,8 +66,14 @@ class Player:
         self.timings=[]
         self.plays=Counter()
         self.uses=Counter()
+        self.reasons=Counter()
+        self.fireball_windows=0
+        self.fireball_targets_hit=0
+        self.expert_steps=0
+        self.first_expert_tick=None
         self.trace=None
         self.teacher=None
+        self.defense_collector=None
 
     def name(self,idx):
         if idx not in self.names:
@@ -141,7 +147,8 @@ class Player:
             air=bool(flags&s.flags['air'])
             if not structure:
                 bins[val('side'),min(2,y*3//32000),int(x>=9000)]+=(.2,(hp or 0)/6000,.2 if hp is None else 0.,.2 if air else 0)
-            if val('side')==0 and (self.teacher or getattr(self.p,'match_strategy',None)) and (self.p.forecast or self.name(val('row')) in {'musketeer','cannon','ice-golem','hog-rider'}):
+            if val('side')==0 and (getattr(self.p,'tower_race',None) or
+                    ((self.teacher or getattr(self.p,'match_strategy',None)) and (self.p.forecast or self.name(val('row')) in {'musketeer','cannon','ice-golem','hog-rider'}))):
                 allies.append(Unit(val('id'),None,self.name(val('row')),x,y,air,False,hp,structure=structure))
             if val('side')!=1 or (structure and not self.new):
                 continue
@@ -167,6 +174,20 @@ class Player:
         else:
             move,focus=self.p.plan(obs,units,features)
         self.timings.append((time.perf_counter()-start)*1000)
+        if getattr(self.p,'using_expert',False):
+            self.expert_steps+=1
+            if self.first_expert_tick is None:
+                self.first_expert_tick=t
+        if not self.pending and 'fireball' in hand:
+            spell_mask=masks[hand.index('fireball')]
+            targets=[z for z in towers if z.owner==1 and 0<z.hitpoints<=159
+                     and spell_mask[int(z.position[1]//1000),int(z.position[0]//1000)]]
+            if targets:
+                self.fireball_windows+=1
+                if move.card=='fireball' and any((move.x-z.position[0])**2+(move.y-z.position[1])**2<=1500**2 for z in targets):
+                    self.fireball_targets_hit+=1
+        if self.defense_collector:
+            self.defense_collector.observe(self,obs,units,hand,move)
         if self.trace is not None:
             self.trace.write(json.dumps(dict(tick=t,seat=self.seat,policy=self.i,elixir=balance,hand=hand,
                                              reason=move.reason,card=move.card,tile=[move.x//1000,move.y//1000],
@@ -178,6 +199,7 @@ class Player:
         self.pending.append((t+s.play_delay_ticks,t,move,focus))
         self.p.submitted_focus[t]=focus
         self.plays[move.card]+=1
+        self.reasons[move.reason]+=1
         if focus:
             self.uses[focus.name]+=1
         return s.play(move.slot,move.x//1000,move.y//1000)
@@ -190,6 +212,14 @@ def main():
     args.add_argument('--groups',type=int,default=4)
     args.add_argument('--start',type=int,default=827100)
     args.add_argument('--matchups',nargs='+',choices=opponents,default=list(opponents))
+    args.add_argument('--opponent-decks',type=Path,help='JSON mapping of matchup names to eight-card decks.')
+    args.add_argument('--coverage-roster',type=Path,help='During training rotate novel legal opponent cards using this roster mapping.')
+    args.add_argument('--candidate-context',type=Path,help='Evaluate an alternative replay head against the installed head.')
+    race_group=args.add_mutually_exclusive_group()
+    race_group.add_argument('--race-population',type=Path,help='Train tower strategies with full episode returns on paired seeds.')
+    race_group.add_argument('--race-policy',type=Path,help='Evaluate one frozen tower strategy against the original policy.')
+    race_group.add_argument('--beatdown-variants',type=Path,help='Benchmark public-card routing settings alongside both controls.')
+    args.add_argument('--tower-incumbent-source',type=Path,help='Frozen tower-policy source before the beatdown fix.')
     args.add_argument('--trace',type=Path)
     args.add_argument('--match-strategy',type=Path)
     args.add_argument('--rollout-head',type=Path)
@@ -197,12 +227,19 @@ def main():
     args.add_argument('--fit-strategies',type=Path,help='Evaluate a JSON mapping of named parameter sets on common training games.')
     args.add_argument('--reference-bot',action='store_true',help='Include CRForge scripted control on the player deck for calibration.')
     args.add_argument('--teacher-data',type=Path)
+    args.add_argument('--defense-returns',type=Path,help='Sample same-board action rewards during normal policy play.')
+    args.add_argument('--collection-without-shadow',action='store_true',
+                      help='During return collection use the cheap policy to visit boards. Score actions in the actual simulator.')
     args.add_argument('--horizon',type=int,default=170)
     args.add_argument('--teacher-interval',type=int,default=30)
     args.add_argument('--teacher-objective',choices=('initial','balanced'),default='balanced')
     for name in ('reference','firstlight','simulator','tables','base','checkpoint','tile-prior','defense-responses','baseline-source'):
         args.add_argument('--'+name,type=Path,required=True)
     a=args.parse_args()
+    if a.collection_without_shadow and not a.defense_returns:
+        raise ValueError('The lower-cost visitation policy is only available for training collection')
+    if a.coverage_roster and not a.defense_returns:
+        raise ValueError('The forced card rotation is for training collection')
     limit_cpu()
     configure(a.firstlight,a.reference)
     sys.path.insert(0,str(a.simulator.resolve()/'python'))
@@ -218,8 +255,57 @@ def main():
     facts={r['id'].replace('_','-'):r for r in catalog}
     native={k:r['sc_name'] for k,r in facts.items()}
     reverse={v:k for k,v in native.items()}
-    trained=actor(MemoryPolicy,a)
-    if a.fit_strategies:
+    roster=json.loads(a.coverage_roster.read_text(encoding='utf8')) if a.coverage_roster else None
+    if roster:
+        reverse.update({record['native']:slug for slug,record in roster.items()})
+    variants=None
+    if a.race_policy or a.race_population:
+        a.beatdown_settings={}
+    if a.beatdown_variants:
+        variants=json.loads(a.beatdown_variants.read_text(encoding='utf8'))
+        if not variants or {'previous','incumbent'} & variants.keys() or not a.tower_incumbent_source:
+            raise ValueError('Expected named beatdown settings and a frozen tower-policy reference')
+        a.beatdown_settings=max(variants.values(),key=lambda p:p['width'])
+    installed=actor(MemoryPolicy,a)
+    trained=copy.copy(installed)
+    if a.collection_without_shadow:
+        trained.forecast=None
+    if a.candidate_context:
+        from response_context import ContextHead
+        trained.context=ContextHead(a.candidate_context)
+    if a.race_policy:
+        from tower_race import TowerRace
+        trained.tower_race=TowerRace.load(a.race_policy)
+        trained.forecast=None
+    if variants:
+        from dataclasses import replace
+        from beatdown_expert import BeatdownExpert
+        templates={'previous':actor(load_previous(a.baseline_source),a),
+                   'incumbent':actor(load_previous(a.tower_incumbent_source),a)}
+        for name,settings in variants.items():
+            expert=BeatdownExpert(**settings)
+            variant=copy.copy(trained)
+            variant.beatdown_expert=expert
+            variant.match_strategy=replace(installed.match_strategy,search_width=expert.width,
+                                           horizon=expert.horizon,rollout_interval=expert.interval)
+            if not expert.width:
+                variant.forecast=None
+            templates[name]=variant
+    elif a.race_population:
+        from tower_race import TowerRace
+        templates={}
+        for label,params in json.loads(a.race_population.read_text(encoding='utf8')).items():
+            variant=copy.copy(trained)
+            variant.tower_race=TowerRace(**params)
+            variant.forecast=None
+            templates[label]=variant
+    elif a.defense_returns:
+        if a.teacher_data or a.fit_strategies or a.reference_bot:
+            raise ValueError('Collect defensive rewards from a single playing policy')
+        templates={'collector':trained}
+    elif a.teacher_data:
+        templates={'teacher':trained}
+    elif a.fit_strategies:
         from match_strategy import MatchStrategy
         templates={}
         for name,params in json.loads(a.fit_strategies.read_text(encoding='utf8')).items():
@@ -227,27 +313,31 @@ def main():
             policy.match_strategy=MatchStrategy(**params)
             templates[name]=policy
     else:
-        templates={'previous':actor(load_previous(a.baseline_source),a),'trained':trained}
-    if a.teacher_data:
-        templates={'teacher':trained}
+        baseline=(installed if a.baseline_source.resolve()==Path(__file__).with_name('memory_policy.py').resolve()
+                  else actor(load_previous(a.baseline_source),a))
+        templates={'previous':baseline,'trained':trained}
     if a.reference_bot:
         templates['scripted']=trained
     names=list(templates)
     width=len(names)
     from contextlib import nullcontext
-    with (a.teacher_data.open('xb') if a.teacher_data else nullcontext()) as data,(a.trace.open('x',encoding='utf8') if a.trace else nullcontext()) as trace, a.out.open('x',encoding='utf8') as out,VectorBattle(width,1,install=a.simulator/'env/build/install/env',tables=a.tables,
+    data_path=a.teacher_data or a.defense_returns
+    with (data_path.open('xb') if data_path else nullcontext()) as data,(a.trace.open('x',encoding='utf8') if a.trace else nullcontext()) as trace, a.out.open('x',encoding='utf8') as out,VectorBattle(width,1,install=a.simulator/'env/build/install/env',tables=a.tables,
               config=LadderConfig(decision_ticks=10,level=11,tower_level=11,mask_version=2),
               jvm_args=('-Xmx256m','-XX:ActiveProcessorCount=1','-XX:+UseSerialGC')) as arena:
         bot=ScriptedBot()
         bot.bind(arena)
+        suite=json.loads(a.opponent_decks.read_text(encoding='utf8')) if a.opponent_decks else opponents
+        if not suite or any(len(deck)!=8 or len(set(deck))!=8 for deck in suite.values()):
+            raise ValueError('Each evaluation deck must contain eight different cards')
         for i in range(a.groups):
-            for j,(matchup,deck) in enumerate(opponents.items()):
-                if matchup not in a.matchups:
+            for j,(matchup,deck) in enumerate(suite.items()):
+                if not a.opponent_decks and matchup not in a.matchups:
                     continue
                 seed=a.start+i*100+j
                 for seat in (0,1):
                     rng=random.Random(seed)
-                    d=[native[n] for n in CARDS];e=[native[n] for n in deck]
+                    d=[native[n] for n in CARDS];e=[native.get(n,n) for n in deck]
                     rng.shuffle(d);rng.shuffle(e)
                     arena.reset([seed]*width,e if seat else d,d if seat else e)
                     players=[Player(arena,k,seat,p,hasattr(p,'responses'),facts,reverse) for k,p in enumerate(templates.values())]
@@ -256,7 +346,15 @@ def main():
                         if names[player.i]=='teacher':
                             from rollout_teacher import RolloutTeacher
                             player.teacher=RolloutTeacher(data,a.horizon,a.teacher_interval,a.teacher_objective)
+                        if a.defense_returns:
+                            from general_defense_rollouts import DefenseCollector
+                            player.defense_collector=DefenseCollector(data,a.horizon,a.teacher_interval)
                     randoms=[np.random.default_rng(seed) for _ in players]
+                    if roster:
+                        from general_defense_roster import CoverageOpponent
+                        opposing=[CoverageOpponent(arena,bot,roster) for _ in players]
+                    else:
+                        opposing=[bot]*len(players)
                     script_rng=np.random.default_rng(seed)
                     done=set()
                     while len(done)<width:
@@ -265,7 +363,7 @@ def main():
                             if k not in done:
                                 arena.actions[k,seat]=(bot(arena.observations[k,seat],arena.masks[k,seat],script_rng)
                                                        if names[k]=='scripted' else p.action())
-                                arena.actions[k,1-seat]=bot(arena.observations[k,1-seat],arena.masks[k,1-seat],randoms[k])
+                                arena.actions[k,1-seat]=opposing[k](arena.observations[k,1-seat],arena.masks[k,1-seat],randoms[k])
                         arena.step()
                         for k,p in enumerate(players):
                             if k in done:
@@ -285,7 +383,14 @@ def main():
                                      median_plan_ms=statistics.median(p.timings) if p.timings else None,
                                      p95_plan_ms=float(np.quantile(p.timings,.95)) if p.timings else None,
                                      forecast_error=p.p.forecast.error if getattr(p.p,'forecast',None) else None,
-                                     actions=p.plays,defended=p.uses)
+                                     actions=p.plays,defended=p.uses,opponent_plays=p.p.inputs.seen,
+                                     towers_lost=sum(arena.schema.field(view,key)<=0 for key in ('own_left_hp','own_right_hp')))
+                            own_hp=[max(0,int(arena.schema.field(view,'own_'+z+'_hp'))) for z in ('left','right','king')]
+                            enemy_hp=[max(0,int(arena.schema.field(view,'enemy_'+z+'_hp'))) for z in ('left','right','king')]
+                            row.update(weakest_princess=min(own_hp[:2]),own_tower_hp=own_hp,enemy_tower_hp=enemy_hp,
+                                       last_tick=int(arena.schema.field(view,'tick')),play_reasons=p.reasons,
+                                       expert_steps=p.expert_steps,first_expert_tick=p.first_expert_tick,
+                                       fireball_lethal_decisions=p.fireball_windows,fireball_lethal_casts=p.fireball_targets_hit)
                             out.write(json.dumps(row)+'\n');out.flush()
             print('Finished seed group',i+1,flush=True)
 

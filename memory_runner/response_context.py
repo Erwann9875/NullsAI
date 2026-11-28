@@ -1,5 +1,7 @@
 """Small replay-trained response head. Live inference uses one NumPy matrix per layer."""
 import numpy as np
+from functools import lru_cache
+import re
 
 from fit_tile_prior import CARDS
 
@@ -9,10 +11,18 @@ def geometry(x,y,age,mirror):
             np.minimum(800,np.maximum(0,age))/800)
 
 
+@lru_cache(maxsize=1024)
+def family_key(name):
+    name=re.sub(r'[_-](?:ev\d+|hero)$','',name,flags=re.IGNORECASE)
+    return ''.join(c for c in name.lower() if c.isalnum())
+
+
 class ContextHead:
     def __init__(self,path):
         with np.load(path,allow_pickle=False) as data:
             self.names={str(name):i for i,name in enumerate(data['names'])}
+            self.family_ids=({family_key(name):i for name,i in self.names.items()}
+                             if 'canonical_families' in data and bool(data['canonical_families']) else None)
             self.weights={k:data[k] for k in ('embedding','trunk','bias','choice','choice_bias',
                                                 'tile_card','tile_hidden','tile_bias','tile','out_bias')}
             if tuple(data['cards'])!=CARDS or self.weights['embedding'].shape[0]!=len(self.names):
@@ -32,14 +42,16 @@ class ContextHead:
             else:
                 if len(theirs)<3:
                     theirs.append(entry)
-                if source is None and event['card']==focus.name and (event['x']<9000)==(focus.x<9000):
-                    source=entry
+                if source is None and (event['x']<9000)==(focus.x<9000):
+                    if event['card']==focus.name or (self.family_ids is not None and family_key(event['card'])==family_key(focus.name)):
+                        source=entry
             if len(ours)==3 and len(theirs)==3 and source is not None:
                 break
         empty=('',0,0,0)
         entries=[source or (focus.name,focus.x,focus.first_y or focus.y,0),
                  *(ours+[empty]*3)[:3],*(theirs+[empty]*3)[:3]]
-        ids=[self.names.get(e[0],0) for e in entries]
+        ids=([self.names.get(e[0],0) for e in entries] if self.family_ids is None else
+             [self.family_ids.get(family_key(e[0]),0) for e in entries])
         nums=[]
         for name,x,y,age in entries:
             nums.extend(geometry(x,y,age,focus.x>=9000) if name else (0.,0.,0.))

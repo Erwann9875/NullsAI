@@ -13,3 +13,5 @@ __pycache__/
 *.joblib
 *.gguf
 *.class
+!/models/hog-cycle/*.pt
+!/models/hog-cycle/*.npz

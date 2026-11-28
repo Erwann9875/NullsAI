@@ -17,7 +17,7 @@ from fit_defense_responses import family
 from response_context import geometry
 
 
-def build(cache,catalog,path):
+def build(cache,catalog,path,*,all_cards=False):
     manifest=json.loads((cache/'manifest.json').read_text())
     vocab=manifest['cards']
     names=['']+sorted({family(n) for n in vocab if n not in ('<pad>','_unknown_ability')})
@@ -28,7 +28,7 @@ def build(cache,catalog,path):
     for name,i in vocab.items():
         n=family(name)
         ids[i]=names.index(n) if n in names else 0
-        threat[i]=n in enemies
+        threat[i]=(n in names and bool(n)) if all_cards else n in enemies
         if n in CARDS:
             own[i]=CARDS.index(n)
     parts=[]
@@ -53,6 +53,10 @@ def build(cache,catalog,path):
                 focus=previous(valid&(side!=s)&threat[a])
                 age=t-get(t,focus)
                 pick=valid&(side==s)&(own[a]>=0)&(focus>=0)&(age>0)&(age<=160)
+                if all_cards:
+                    # A defensive deployment stays on our side or at the bridge and near the push.
+                    # Leave opposite-lane counterattacks to the existing offensive policy.
+                    pick &= (y<18500)&(np.abs(x-get(x,focus))<=7000)&(own[a]!=CARDS.index('hog-rider'))
                 if not pick.any():
                     continue
                 earlier=[focus]
@@ -85,7 +89,8 @@ def build(cache,catalog,path):
                 labels=np.stack([own[a][pick],y[pick]//1000,np.where(mirror,17-x[pick]//1000,x[pick]//1000),split],1)
                 parts.append((np.stack(cats,1).astype('int16'),np.stack(floats,1).astype('float16'),labels.astype('uint8')))
     cats,features,labels=[np.concatenate(column) for column in zip(*parts)]
-    np.savez(path,cats=cats,features=features,labels=labels,names=names,revision=manifest['dataset_revision'])
+    np.savez(path,cats=cats,features=features,labels=labels,names=names,revision=manifest['dataset_revision'],
+             examples_kind='all_cards_defense_v1' if all_cards else 'original')
 
 
 class Head(nn.Module):

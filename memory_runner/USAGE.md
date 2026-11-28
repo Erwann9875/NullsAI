@@ -17,7 +17,7 @@ git -C .runtime/reference sparse-checkout set src engine/rl engine/data data
 git -C .runtime/reference checkout --detach 5609f61a10621ea5afb8669dfb787d6c6fde3cfe
 ```
 
-Place the v4.4.2 base checkpoint `best_model.pt`, the fitted residual `selected.pt`, and the replay placement table `tile-prior.npz` in `.runtime/models/`, or specify their paths with `--base`, `--checkpoint`, and `--tile-prior`. Both checkpoints are verified by SHA-256. To regenerate the placement table from an existing IL_Replay cache containing `manifest.json` and the split NPZ shards, run `python memory_runner/fit_tile_prior.py PATH_TO_CACHE .runtime/models/tile-prior.npz`.
+The [published Hog 2.6 model](../models/hog-cycle/README.md) includes both checkpoints, placement and defense tables, and the settings from the [16-deck benchmark](../results/beatdown/README.md). Copy its assets into `.runtime/models/` and build the forecast as described in the model instructions. The runner verifies both checkpoints by SHA-256. To regenerate the placement table from an existing IL_Replay cache containing `manifest.json` and the split NPZ shards, run `python memory_runner/fit_tile_prior.py PATH_TO_CACHE .runtime/models/tile-prior.npz`.
 
 ## Play one match
 
@@ -101,3 +101,61 @@ python memory_runner/evaluate_defense_matches.py @bench --matchups beatdown --st
 python memory_runner/fit_rollout_head.py "$models/rollout-head.npz" "$models/labels-1.npy" "$models/labels-2.npy" --canonical --ranking --pairwise --epochs 45
 python memory_runner/evaluate_defense_matches.py @bench --groups 20 --start 3196100 --out "$models/paired-test.jsonl"
 ```
+
+## Train defense across the replay vocabulary
+
+The shared defense head starts from the installed replay weights. It predicts a card and tile from recent public plays, lane, timing and hand availability. Training includes every opponent card family in the replay cache, groups evolution and hero variants under their base card, and gives rarer families more weight. It uses same-lane responses on the defender's half or near the bridge. The replay report measures card agreement and tile distance against recorded plays on disjoint matches, including a separate breakdown for overlapping opponent plays.
+
+```powershell
+$out = '.runtime/general-defense'
+New-Item -ItemType Directory -Force $out | Out-Null
+python memory_runner/train_general_defense.py --cache $cache --catalog $catalog --examples "$out/examples.npz" --previous "$models/defense-context.npz" --out "$out/replay.npz" --report "$out/replay.json"
+$decks = 'memory_runner/general_defense_decks.json'
+$current = @('--baseline-source','memory_runner/memory_policy.py')
+```
+
+Use the same checkpoint, table, simulator and FirstLight paths as in the full-match example. In the following commands, `$assets` contains its `--reference`, `--firstlight`, `--simulator`, `--tables`, `--base`, `--checkpoint`, `--tile-prior` and `--defense-responses` arguments.
+
+```powershell
+python memory_runner/evaluate_defense_matches.py @assets @current --candidate-context "$out/replay.npz" --opponent-decks $decks --start 8170200 --groups 1 --horizon 160 --teacher-interval 60 --defense-returns "$out/returns.npy" --collection-without-shadow --out "$out/collection.jsonl"
+python memory_runner/general_defense_roster.py --cache $cache --reference .runtime/reference --tables $tables --firstlight $firstlight --seed 100377 --out "$out/roster-decks.json" --mapping "$out/roster-map.json"
+python memory_runner/evaluate_defense_matches.py @assets @current --candidate-context "$out/replay.npz" --opponent-decks "$out/roster-decks.json" --coverage-roster "$out/roster-map.json" --start 8512200 --groups 1 --horizon 160 --teacher-interval 60 --defense-returns "$out/roster-returns.npy" --collection-without-shadow --out "$out/roster-collection.jsonl"
+python memory_runner/fit_general_returns.py --examples "$out/examples.npz" --returns "$out/returns.npy" "$out/roster-returns.npy" --previous "$out/replay.npz" --out "$out/reinforced.npz" --report "$out/returns.json"
+python memory_runner/evaluate_defense_matches.py @assets @current --candidate-context "$out/reinforced.npz" --opponent-decks $decks --start 8671200 --groups 1 --out "$out/test.jsonl"
+python memory_runner/report_general_defense.py "$out/test.jsonl" "$out/matches.json"
+```
+
+The collector tries affordable defenders from the same board and estimates their value from tower HP, surviving troops and elixir. The reinforcement update adjusts the card-choice layer and retains the trained placement layers. The match benchmark compares the installed and candidate heads on the same seed, deck order, opponent and seat. The live runner loads the selected head from `defense-context.npz` beside the tile prior.
+
+The roster generator joins the replay families to decoded simulator records using the installed card IDs and display names. It distributes troops, buildings and spells across eight-card decks and checks that each family appears. The training opponent rotates its cards through legal placements. Check the recorded `opponent_plays` to measure actual exposure. Evaluation uses the normal scripted opponent.
+
+## Train the full-match tower policy
+
+This policy keeps the existing replay checkpoint and fits elixir thresholds, lane priorities and spell use in complete Hog 2.6 matches. Fitness uses the match result (a draw earns half a win), the weaker friendly Princess Tower's remaining HP, Princess Towers lost and the final crown margin. A destroyed Princess Tower contributes zero weakest-tower HP. The optional refinement also tests whether existing friendly troops can handle incoming pressure.
+
+Use a copy of the previous runner source and its original model directory to reproduce the comparison. Set `$assets` to the benchmark paths documented above. Point `--candidate-context` to the fitted defensive context for the challenger. Use disjoint training, development and final test seeds. All candidates receive the same shuffled hands and play from both seats.
+
+```powershell
+$decks = 'memory_runner/general_defense_decks.json'
+$common = $assets + @('--baseline-source', $frozenRunner, '--candidate-context', $fittedContext)
+python memory_runner/train_tower_race.py --directory $fit --decks $decks --seed 11031500 -- @common
+python memory_runner/evaluate_defense_matches.py @common --race-policy "$fit/selected.json" --opponent-decks $decks --start 11901800 --groups 3 --out "$fit/holdout.jsonl"
+python memory_runner/report_tower_race.py --decks $decks --out "$fit/holdout.json" "$fit/holdout.jsonl"
+```
+
+For a refinement pass supply `--refine-from PATH_TO_SELECTED_JSON` before the trainer's `--` separator and use a fresh training seed. The evaluator uses one simulator worker and single-threaded CPU inference. The installed bundle pairs `tower-race.json` with the evaluated `tower-race-context.npz` beside the tile prior. The manifest's `context_sha256` must match the weights.
+
+### Recover and verify beatdown defense
+
+Fit the reveal cues from completed paired old-runner and tower-policy games. Use the complete deck catalog so the trainer can reject cues shared with the protected decks. During a match the runner can switch to the existing rollout planner after a qualifying opposing troop is observed. The tower finisher remains available. Preview width, horizon and planning interval are selected on complete Giant and air matches, with control decks included in the same development run.
+
+```powershell
+python memory_runner/train_beatdown_expert.py fit --games $priorRun $priorReplication --decks $decks --catalog $catalog --out "$fit/variants.json"
+$compare = $common + @('--tower-incumbent-source',$frozenTowerRunner)
+python memory_runner/evaluate_defense_matches.py @compare --beatdown-variants "$fit/variants.json" --opponent-decks $developmentDecks --groups 6 --start 16281000 --out "$fit/development.jsonl"
+python memory_runner/train_beatdown_expert.py select --games "$fit/development.jsonl" --variants "$fit/variants.json" --out "$fit/locked.json"
+python memory_runner/evaluate_defense_matches.py @compare --beatdown-variants "$fit/locked.json" --opponent-decks $decks --groups 12 --start 17493000 --out "$fit/holdout.jsonl"
+python memory_runner/report_beatdown_expert.py --games "$fit/holdout.jsonl" --decks $decks --expected-groups 12 --out "$fit/report.json"
+```
+
+The `trained` object in the locked file goes into the installed manifest as `beatdown_expert`. It uses the existing rollout head and strategy settings beside the tile prior. Preview-enabled settings also use the compiled CRForge forecast from the full-match setup.

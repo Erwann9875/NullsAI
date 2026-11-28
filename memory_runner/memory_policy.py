@@ -1,4 +1,6 @@
 import hashlib
+import json
+from dataclasses import replace
 import math
 import time
 
@@ -20,6 +22,7 @@ from runtime import REPO
 
 BASE_SHA = 'e0b7a48db490dffe7a2b26423c40e332bae4822e00b3cfa32a3ebe15a7b2247b'
 SELECTED_SHA = 'ef6614717c5337add5c16668dc6659cdfc6127fb6fdad4778e8cc559d9cd41ad'
+PUBLISHED_SELECTED_SHA = '01ae122c78d1002e1e5519ac2802db5678f5a7506c85bf2b2763b423f0f1040b'
 
 
 def cannon_defense(obs, pressure, allies, hand, ready, elixir):
@@ -63,9 +66,9 @@ class MemoryPolicy:
         selected=args.checkpoint
         if base.name != 'best_model.pt':
             raise ValueError('--base must point to best_model.pt')
-        for path, expected in ((base, BASE_SHA), (selected, SELECTED_SHA)):
+        for path, expected in ((base, (BASE_SHA,)), (selected, (SELECTED_SHA, PUBLISHED_SELECTED_SHA))):
             with path.open('rb') as stream:
-                if hashlib.file_digest(stream, 'sha256').hexdigest() != expected:
+                if hashlib.file_digest(stream, 'sha256').hexdigest() not in expected:
                     raise ValueError(f'Unexpected checkpoint at {path}')
         model=SearchPolicy(model_dir=base.parent,device='cpu',tower_hp=False)
         model.load_state_dict(torch.load(selected,map_location='cpu',weights_only=True)['policy'])
@@ -93,26 +96,49 @@ class MemoryPolicy:
         bush_path=args.tile_prior.with_name('bush-defense.npz')
         self.bush_response=BushResponse(bush_path) if bush_path.is_file() else None
         context_path=path.with_name('defense-context.npz')
+        race_path=args.tile_prior.with_name('tower-race.json')
+        self.tower_race=None
+        route_settings = getattr(args,'beatdown_settings',None)
+        if race_path.is_file():
+            from tower_race import TowerRace
+            if self.responses is None:
+                raise ValueError('The tower-race policy requires its defensive response table')
+            manifest=json.loads(race_path.read_text(encoding='utf8'))
+            self.tower_race,context_path=TowerRace.load_bundle(race_path,manifest)
+            if route_settings is None:
+                route_settings=manifest.get('beatdown_expert')
+        self.beatdown_expert=None
+        if route_settings:
+            from beatdown_expert import BeatdownExpert
+            if self.tower_race is None:
+                raise ValueError('Beatdown routing requires the fitted tower policy')
+            self.beatdown_expert=BeatdownExpert(**route_settings)
         self.context=ContextHead(context_path) if self.responses and context_path.exists() else None
         self.first_y={}
         self.allies=[]
         explicit_strategy=getattr(args,'match_strategy',None)
         strategy_path=explicit_strategy or args.tile_prior.with_name('match-strategy.json')
-        self.match_strategy=MatchStrategy.load(strategy_path) if explicit_strategy or strategy_path.exists() else None
+        needs_rollout=self.tower_race is None or self.beatdown_expert is not None
+        self.match_strategy=(MatchStrategy.load(strategy_path) if needs_rollout and
+                             (explicit_strategy or strategy_path.exists() or self.beatdown_expert) else None)
+        if self.beatdown_expert:
+            expert=self.beatdown_expert
+            self.match_strategy=replace(self.match_strategy,matchup_gate=False,search_width=expert.width,
+                                        rollout_interval=expert.interval,horizon=expert.horizon)
         self.general_strategy=None
         if self.match_strategy and self.match_strategy.matchup_gate:
-            import json
             general=json.loads(strategy_path.read_text(encoding='utf8')).get('general')
             if general:
                 self.general_strategy=MatchStrategy(**general)
         from rollout_choices import RolloutHead
         head_path=getattr(args,'rollout_head',None) or args.tile_prior.with_name('rollout-head.npz')
-        self.rollout_head=RolloutHead(head_path) if getattr(args,'rollout_head',None) or head_path.exists() else None
-        if self.match_strategy and self.rollout_head is None and not getattr(args,'teacher_data',None):
+        self.rollout_head=(RolloutHead(head_path) if needs_rollout and
+                           (getattr(args,'rollout_head',None) or head_path.exists()) else None)
+        if needs_rollout and self.match_strategy and self.rollout_head is None and not getattr(args,'teacher_data',None):
             raise ValueError('The full-match policy requires rollout-head.npz next to the tile prior or --rollout-head.')
         self.next_rollout_tick=0
         self.forecast=None
-        if getattr(args,'public_classes',None) or (self.match_strategy and self.match_strategy.search_width):
+        if (self.tower_race is None and getattr(args,'public_classes',None)) or (self.match_strategy and self.match_strategy.search_width):
             args.public_classes=getattr(args,'public_classes',None) or args.tile_prior.parent/'crforge-public'
             args.simulator=getattr(args,'simulator',None) or args.firstlight/'.runtime/crforge'
             args.tables=getattr(args,'tables',None) or args.firstlight/'.runtime/crforge-cache/tables/16.635.8'
@@ -181,7 +207,7 @@ class MemoryPolicy:
                 first_y[e.entity_id]=self.first_y.get(e.entity_id,y)
                 threats.append(Unit(e.entity_id,e.card_id,name,x,y,air,buildings,e.hitpoints,vx,vy,
                                     structure,getattr(e,'targetable',None),first_y[e.entity_id]))
-            elif name=='cannon' or (self.match_strategy and (self.forecast or name in {'musketeer','ice-golem','hog-rider'})):
+            elif getattr(self,'tower_race',None) or name=='cannon' or (self.match_strategy and (self.forecast or name in {'musketeer','ice-golem','hog-rider'})):
                 allies.append(Unit(e.entity_id,e.card_id,name,x,y,air,buildings,e.hitpoints,structure=structure))
         self.first_y=first_y
         self.allies=allies
@@ -200,6 +226,18 @@ class MemoryPolicy:
             area=obs.action_mask.placement_masks[str(ready[card])]['row_major']
             return np.asarray(area,dtype=bool)[self.rows,self.cols]&self.tile_masks[card in ('fireball','the-log')].numpy()
         priority={u.id:threat_priority(u,obs.towers) for u in units}
+        race=getattr(self,'tower_race',None)
+        expert=getattr(self,'beatdown_expert',None)
+        self.using_expert=bool(expert and expert.recognizes(self.inputs.seen,units))
+        if self.using_expert:
+            if not self.builder.pending:
+                _,finish=race.finish(obs,ready)
+                if finish:
+                    self.last_planner='tower_race'
+                    return finish,None
+            race=None
+        if race:
+            race.priorities(obs,units,priority)
         pressure=[u for u in units if math.isfinite(priority[u.id])]
         if self.builder.pending:
             if len(self.builder.pending) >= 2:
@@ -211,6 +249,12 @@ class MemoryPolicy:
             if not pressure:
                 return Move(reason='awaiting_deployment'),None
         lead=min(pressure,key=lambda u:priority[u.id],default=None)
+        if race and not self.builder.pending:
+            pressure.sort(key=lambda u:priority[u.id])
+            move=race.attack(obs,units,self.allies,pressure,ready,elixir)
+            if move is not None:
+                self.last_planner='tower_race'
+                return move,None
         if lead and lead.name=='bush-goblin' and self.bush_response is not None:
             group=[u for u in pressure if u.name==lead.name and abs(u.x-lead.x)<=3500 and abs(u.y-lead.y)<=3000]
             if self.recent and any(u.id==self.recent[0] for u in group) and obs.tick-self.recent[1]<28:
@@ -219,11 +263,12 @@ class MemoryPolicy:
             if move is not None:
                 self.last_planner='bush_response'
                 return move,lead
-        intercept, protect_budget = cannon_defense(obs, pressure, self.allies, hand, ready, elixir)
+        cannon_threats=([u for u in pressure if (u.x<9000)==(lead.x<9000)] if race and lead else pressure)
+        intercept, protect_budget = cannon_defense(obs, cannon_threats, self.allies, hand, ready, elixir)
         if intercept is not None:
             self.last_planner='cannon_defense'
             return intercept
-        strategy=self.match_strategy
+        strategy=None if race else self.match_strategy
         if strategy and strategy.matchup_gate:
             seen=set(self.inputs.seen).union(u.name for u in units)
             if not seen.intersection(strategy.specialist_triggers):
